@@ -1,0 +1,118 @@
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Mirror;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace GameCore;
+
+public class RoundStart : NetworkBehaviour
+{
+	public static RoundStart singleton;
+
+	public static bool LobbyLock;
+
+	public static bool _singletonSet;
+
+	[SyncVar]
+	public short Timer = -2;
+
+	public short _lastTimer = -1;
+
+	public static readonly Stopwatch RoundStartTimer;
+
+	public static bool RoundStarted
+	{
+		get
+		{
+			if (_singletonSet)
+			{
+				return singleton.Timer == -1;
+			}
+			return false;
+		}
+	}
+
+	public static TimeSpan RoundLength => RoundStartTimer.Elapsed;
+
+	public short NetworkTimer
+	{
+		get
+		{
+			return Timer;
+		}
+		[param: In]
+		set
+		{
+			((NetworkBehaviour)this).GeneratedSyncVarSetter<short>(value, ref Timer, 1uL, (Action<short, short>)null);
+		}
+	}
+
+	static RoundStart()
+	{
+		RoundStartTimer = new Stopwatch();
+		SceneManager.sceneLoaded += OnSceneLoaded;
+	}
+
+	public static void OnSceneLoaded(Scene scene, LoadSceneMode mode)
+	{
+		RoundStartTimer.Reset();
+	}
+
+	public void Start()
+	{
+		//IL_0006: Unknown result type (might be due to invalid IL or missing references)
+		((Transform)((Component)this).GetComponent<RectTransform>()).localPosition = Vector3.zero;
+	}
+
+	public void Awake()
+	{
+		singleton = this;
+		_singletonSet = true;
+	}
+
+	public void OnDestroy()
+	{
+		_singletonSet = false;
+	}
+
+	public void Update()
+	{
+	}
+
+	public override bool Weaved()
+	{
+		return true;
+	}
+
+	public override void SerializeSyncVars(NetworkWriter writer, bool forceAll)
+	{
+		((NetworkBehaviour)this).SerializeSyncVars(writer, forceAll);
+		if (forceAll)
+		{
+			NetworkWriterExtensions.WriteShort(writer, Timer);
+			return;
+		}
+		NetworkWriterExtensions.WriteULong(writer, ((NetworkBehaviour)this).syncVarDirtyBits);
+		if ((((NetworkBehaviour)this).syncVarDirtyBits & 1L) != 0L)
+		{
+			NetworkWriterExtensions.WriteShort(writer, Timer);
+		}
+	}
+
+	public override void DeserializeSyncVars(NetworkReader reader, bool initialState)
+	{
+		((NetworkBehaviour)this).DeserializeSyncVars(reader, initialState);
+		if (initialState)
+		{
+			((NetworkBehaviour)this).GeneratedSyncVarDeserialize<short>(ref Timer, (Action<short, short>)null, NetworkReaderExtensions.ReadShort(reader));
+			return;
+		}
+		long num = (long)NetworkReaderExtensions.ReadULong(reader);
+		if ((num & 1L) != 0L)
+		{
+			((NetworkBehaviour)this).GeneratedSyncVarDeserialize<short>(ref Timer, (Action<short, short>)null, NetworkReaderExtensions.ReadShort(reader));
+		}
+	}
+}

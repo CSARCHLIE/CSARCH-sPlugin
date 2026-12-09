@@ -9,16 +9,13 @@ namespace CSARCHsPlugins.Events.EventArgs.Player
     {
         public void OnPlayerSpawned(SpawnedEventArgs ev)
         {
-            if (ev.Player.Role.Type != RoleTypeId.NtfPrivate)
+            var player = ev?.Player;
+            if (player == null || !player.IsConnected || player.Role.Type != RoleTypeId.NtfPrivate)
                 return;
-            var items = ev.Player.Items.ToArray();
-            foreach (var it in items)
+            foreach (var item in player.Items.Where(item => item.Type == ItemType.KeycardMTFOperative).ToArray())
             {
-                if (it.Type == ItemType.KeycardMTFOperative)
-                {
-                    ev.Player.RemoveItem(it);
-                    ev.Player.AddItem(ItemType.KeycardMTFPrivate);
-                }
+                if (player.RemoveItem(item))
+                    player.AddItem(ItemType.KeycardMTFPrivate);
             }
         }
     }

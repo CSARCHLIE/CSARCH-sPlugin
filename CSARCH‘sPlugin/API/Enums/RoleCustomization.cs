@@ -3,6 +3,7 @@ namespace CSARCHsPlugins.API.Enums
     /// <summary>
     /// 角色定制化选项枚举
     /// </summary>
+    [System.Flags]
     public enum RoleCustomization
     {
         /// <summary>

@@ -1,0 +1,99 @@
+using CameraShaking;
+using InventorySystem.Items.Firearms.Attachments;
+using InventorySystem.Items.Firearms.Modules.Misc;
+using UnityEngine;
+
+namespace InventorySystem.Items.Firearms.Modules;
+
+public class RecoilPatternModule : ModuleBase, IDisplayableRecoilProviderModule
+{
+	public SubsequentShotsCounter _counter;
+
+	[field: SerializeField]
+	public RecoilSettings BaseRecoil { get; set; }
+
+	[field: SerializeField]
+	public float AdsRecoilScale { get; set; }
+
+	[field: SerializeField]
+	public AnimationCurve ZAxisScale { get; set; }
+
+	[field: SerializeField]
+	public AnimationCurve FovKickScale { get; set; }
+
+	[field: SerializeField]
+	public AnimationCurve HorizontalKickScale { get; set; }
+
+	[field: SerializeField]
+	public AnimationCurve VerticalKickScale { get; set; }
+
+	public float DisplayHipRecoilDegrees
+	{
+		get
+		{
+			//IL_002d: Unknown result type (might be due to invalid IL or missing references)
+			//IL_0032: Unknown result type (might be due to invalid IL or missing references)
+			float scale = Firearm.AttachmentsValue(AttachmentParam.OverallRecoilMultiplier);
+			float num = 0f;
+			for (int i = 0; i < 10; i++)
+			{
+				RecoilSettings recoilSettings = Evaluate(i, scale);
+				float num2 = num;
+				Vector2 val = new Vector2(recoilSettings.SideKick, recoilSettings.UpKick);
+				num = num2 + val.magnitude;
+			}
+			return num / 10f;
+		}
+	}
+
+	public float DisplayAdsRecoilDegrees => HipToAds(DisplayHipRecoilDegrees);
+
+	public virtual RecoilSettings Evaluate(int numberOfShots, float scale = 1f)
+	{
+		ModuleBase[] modules = Firearm.Modules;
+		for (int i = 0; i < modules.Length; i++)
+		{
+			if (modules[i] is IRecoilScalingModule recoilScalingModule)
+			{
+				scale *= recoilScalingModule.RecoilMultiplier;
+			}
+		}
+		return new RecoilSettings(BaseRecoil.AnimationTime, BaseRecoil.ZAxis * ZAxisScale.Evaluate((float)numberOfShots) * scale, (BaseRecoil.FovKick - 1f) * FovKickScale.Evaluate((float)numberOfShots) * scale + 1f, BaseRecoil.UpKick * VerticalKickScale.Evaluate((float)numberOfShots) * scale, BaseRecoil.SideKick * HorizontalKickScale.Evaluate((float)numberOfShots) * scale);
+	}
+
+	public override void OnAdded()
+	{
+		base.OnAdded();
+		if (Firearm.IsLocalPlayer)
+		{
+			_counter = new SubsequentShotsCounter(Firearm);
+			_counter.OnShotRecorded += OnShot;
+		}
+	}
+
+	public float HipToAds(float hip)
+	{
+		float modifierValue = Firearm.AttachmentsValue(AttachmentParam.AdsRecoilMultiplier);
+		float num = AttachmentsUtils.MixValue(AdsRecoilScale, modifierValue, ParameterMixingMode.Percent);
+		return hip * num;
+	}
+
+	public void OnShot()
+	{
+		int subsequentShots = _counter.SubsequentShots;
+		float num = (Firearm.TryGetModule<IAdsModule>(out var module) ? module.AdsAmount : 0f);
+		float num2 = Firearm.AttachmentsValue(AttachmentParam.OverallRecoilMultiplier);
+		float num3 = HipToAds(num2);
+		CameraShakeController.AddEffect(new RecoilShake(Evaluate(subsequentShots, Mathf.Lerp(num2, num3, num))));
+	}
+
+	public void Update()
+	{
+		_counter?.Update();
+	}
+
+	public void OnDestroy()
+	{
+		_counter?.Destruct();
+	}
+}

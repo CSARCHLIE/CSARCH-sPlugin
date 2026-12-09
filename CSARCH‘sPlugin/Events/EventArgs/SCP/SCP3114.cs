@@ -19,24 +19,27 @@ namespace CSARCHsPlugins.Events.EventArgs.SCP
             if (!config.SCP3114.Enabled)
                 return;
 
-            if (global::Exiled.API.Features.Player.Count < config.SCP3114.MinPlayersToReplace)
+            var players = global::Exiled.API.Features.Player.List
+                .Where(player => player.IsConnected && player.IsVerified && !player.IsNPC)
+                .ToList();
+            if (players.Count < System.Math.Max(0, config.SCP3114.MinPlayersToReplace) ||
+                players.Any(player => player.Role.Type == RoleTypeId.Scp3114))
                 return;
 
-            var scpPlayers = global::Exiled.API.Features.Player.List
-            .Where(p => p.Role.Team == Team.FoundationForces
-             || p.Role.Team == Team.ClassD
-             || p.Role.Team == Team.ChaosInsurgency)
+            var candidates = players
+                .Where(player => player.IsAlive && (player.Role.Team == Team.FoundationForces ||
+                    player.Role.Team == Team.ClassD || player.Role.Team == Team.ChaosInsurgency))
                 .ToList();
 
-            if (scpPlayers.Count == 0)
+            if (candidates.Count == 0)
                 return;
 
-            var randomIndex = UnityEngine.Random.Range(0, scpPlayers.Count);
-            var selectedPlayer = scpPlayers[randomIndex];
+            var selectedPlayer = candidates[UnityEngine.Random.Range(0, candidates.Count)];
 
             selectedPlayer.Role.Set(RoleTypeId.Scp3114, Exiled.API.Enums.SpawnReason.RoundStart);
 
-            if (config.SCP3114.BroadcastDuration > 0)
+            if (selectedPlayer.Role.Type == RoleTypeId.Scp3114 && config.SCP3114.BroadcastDuration > 0 &&
+                !string.IsNullOrWhiteSpace(config.SCP3114.BroadcastMessage))
             {
                 Map.Broadcast(config.SCP3114.BroadcastDuration, config.SCP3114.BroadcastMessage);
             }

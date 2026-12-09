@@ -1,5 +1,9 @@
-﻿using Exiled.Events.EventArgs.Player;
+﻿using Exiled.API.Features;
+using Exiled.API.Extensions;
+using Exiled.Events.EventArgs.Player;
 using PlayerRoles;
+using System.Linq;
+using ExiledPlayer = Exiled.API.Features.Player;
 
 namespace CSARCHsPlugins.Events.EventArgs.Player
 {
@@ -14,26 +18,38 @@ namespace CSARCHsPlugins.Events.EventArgs.Player
 
         public void OnPlayerSpawned(SpawnedEventArgs ev)
         {
-            if (!config.IsEnabled || ev.Player.Role.Type != RoleTypeId.ClassD)
+            ExiledPlayer player = ev?.Player;
+            if (player == null || !player.IsConnected || player.Role.Type != RoleTypeId.ClassD)
                 return;
 
-            if (config.GiveKeyCard.ClearInventory)
-                ev.Player.ClearInventory();
-
-            if (config.GiveKeyCard.GiveKeycard)
-                ev.Player.AddItem(config.GiveKeyCard.KeycardType);
-
-            if (!config.GiveKeyCard.BroadcastEnabled)
+            GiveKeyCardConfig settings = config.GiveKeyCard;
+            if (settings == null || !settings.GiveKeycard)
                 return;
 
-            string message = config.GiveKeyCard.BroadcastMessageTemplate;
-            if (string.IsNullOrEmpty(message))
-                message = config.GiveKeyCard.BroadcastMessage;
+            if (!(settings.KeycardType.GetItemBase() is InventorySystem.Items.Keycards.KeycardItem))
+            {
+                Log.Warn($"[KeycardDistribution] Invalid keycard type {settings.KeycardType}.");
+                return;
+            }
 
-            message = message
-                .Replace("{prefix}", config.GiveKeyCard.BroadcastPrefix)
-                .Replace("{player}", ev.Player.Nickname);
-            ev.Player.Broadcast(config.GiveKeyCard.BroadcastDuration, message);
+            if (player.Items.Any(item => item.Type == settings.KeycardType))
+                return;
+
+            if (settings.ClearInventory)
+                player.ClearInventory();
+
+            if (player.AddItem(settings.KeycardType) == null ||
+                !settings.BroadcastEnabled || settings.BroadcastDuration == 0)
+                return;
+
+            string message = string.IsNullOrEmpty(settings.BroadcastMessageTemplate)
+                ? settings.BroadcastMessage : settings.BroadcastMessageTemplate;
+            if (!string.IsNullOrWhiteSpace(message))
+            {
+                player.Broadcast(settings.BroadcastDuration, message
+                    .Replace("{prefix}", settings.BroadcastPrefix ?? string.Empty)
+                    .Replace("{player}", player.Nickname ?? string.Empty));
+            }
         }
     }
 }

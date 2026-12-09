@@ -2,7 +2,6 @@ using Exiled.API.Enums;
 using Exiled.API.Features;
 using Exiled.API.Features.Items;
 using Exiled.Events.EventArgs.Player;
-using MEC;
 using System.Linq;
 
 namespace CSARCHsPlugins.Events.EventArgs.Items
@@ -15,56 +14,53 @@ namespace CSARCHsPlugins.Events.EventArgs.Items
         public KeycardSystem(Config config)
         {
             Config = config;
+            if(!config.KeycardSystem.Enabled)
+            {
+                Log.Warn("KeycardSystem已禁用");
+            }
         }
 
         public Config Config { get; }
 
         public void OnInteractingDoor(InteractingDoorEventArgs ev)
         {
-            if (ev.IsAllowed || ev.Door.IsLocked)
+            if (ev?.Player == null || ev.Door == null || ev.IsAllowed || !ev.CanInteract || ev.Door.IsLocked)
                 return;
 
-            Keycard keycard = FindMatchingKeycard(ev.Player, ev.Door.KeycardPermissions);
-
-            if (keycard == null)
-                return;
-
-            Item originalItem = ev.Player.CurrentItem;
-            ev.Player.CurrentItem = keycard;
-            ev.IsAllowed = true;
-
-            Timing.CallDelayed(0.01f, () =>
-            {
-                if (ev.Player == null || !ev.Player.IsAlive)
-                    return;
-
-                ev.Player.CurrentItem = originalItem != null && ev.Player.Items.Contains(originalItem)
-                    ? originalItem
-                    : null;
-            });
+            if (HasMatchingKeycard(ev.Player, ev.Door.KeycardPermissions, ev.Door.RequireAllPermissions))
+                ev.IsAllowed = true;
         }
 
         public void OnInteractingLocker(InteractingLockerEventArgs ev)
         {
-            if (ev.IsAllowed)
+            if (ev == null || ev.Player == null || ev.InteractingChamber == null || ev.IsAllowed)
                 return;
 
-            if (FindMatchingKeycard(ev.Player, ev.InteractingChamber.RequiredPermissions) != null)
+            if (HasMatchingKeycard(ev.Player, ev.InteractingChamber.RequiredPermissions, true))
                 ev.IsAllowed = true;
         }
 
-        private static Keycard FindMatchingKeycard(Exiled.API.Features.Player player, KeycardPermissions requiredPermissions)
+        private static bool HasMatchingKeycard(
+            Exiled.API.Features.Player player,
+            KeycardPermissions requiredPermissions,
+            bool requireAllPermissions)
         {
-            return player.Items
+            return requiredPermissions != KeycardPermissions.None && player.Items
                 .OfType<Keycard>()
-                .FirstOrDefault(card => HasRequiredPermissions(card.Permissions, requiredPermissions));
+                .Any(card => HasRequiredPermissions(
+                    card.Permissions,
+                    requiredPermissions,
+                    requireAllPermissions));
         }
 
         private static bool HasRequiredPermissions(
             KeycardPermissions cardPermissions,
-            KeycardPermissions requiredPermissions)
+            KeycardPermissions requiredPermissions,
+            bool requireAllPermissions)
         {
-            return (cardPermissions & requiredPermissions) == requiredPermissions;
+            return requireAllPermissions
+                ? (cardPermissions & requiredPermissions) == requiredPermissions
+                : (cardPermissions & requiredPermissions) != KeycardPermissions.None;
         }
     }
 }

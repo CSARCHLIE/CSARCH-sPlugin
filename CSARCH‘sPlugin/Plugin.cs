@@ -1,12 +1,7 @@
-﻿using CSARCHsPlugins.API.Enums;
-using CSARCHsPlugins.API.UI;
-using CSARCHsPlugins.Events.EventArgs.Items;
-using CSARCHsPlugins.Events.EventArgs.Player;
-using CSARCHsPlugins.Events.EventArgs.SCP;
-using CSARCHsPlugins.Events.EventArgs.Server;
 using CSARCHsPlugins.Events.Handlers;
 using Exiled.API.Features;
 using System;
+
 namespace CSARCHsPlugins
 {
     public class Plugin : Plugin<Config>
@@ -14,21 +9,15 @@ namespace CSARCHsPlugins
         public override string Author => "CSARCH";
         public override string Name => "CSARCH's Plugin";
         public override string Prefix => "CSARCH's Plugin";
-        public override Version Version => new Version(7, 2, 0);
-        public override Version RequiredExiledVersion => new Version(9, 13, 2);
-        private Keycardgive keycardgive;
-        private InfiniteAmmo infiniteAmmo;
-        private Cleaner cleaner;
-        private KeycardSystem keycardSystem;
-        private SCP207Yes scp207Yes;
+        public override Version Version => typeof(Plugin).Assembly.GetName().Version;
+        public override Version RequiredExiledVersion => new Version(9, 15, 3);
         private EventRegistrar handlers;
-        private PlayerNameDisplay playernameDisplay;
-        private MTFKeycardFixer mtfKeycardFixer;
-        private SCP3114 scp3114;
-        private SCPHealthPlus scpHealthPlus;
 
         public override void OnEnabled()
         {
+            if (handlers != null)
+                return;
+
             Log.Info($@"
 ╔══════════════════════════════════════════════════════╗
                      CSARCH's Plugin
@@ -46,56 +35,16 @@ namespace CSARCHsPlugins
                 return;
             }
 
-            if (Config.GiveKeyCard.GiveKeycard)
+            handlers = new EventRegistrar(Config);
+            try
             {
-                keycardgive = new Keycardgive(Config);
-                Log.Info($"[{SystemType.KeycardDistribution}] Loaded");
+                handlers.Register();
             }
-
-            if (Config.InfiniteAmmo.Enabled)
+            catch
             {
-                infiniteAmmo = new InfiniteAmmo(Config);
-                Log.Info($"[{SystemType.InfiniteAmmo}] Loaded");
+                StopHandlers();
+                throw;
             }
-
-            if (Config.Cleaner.Enabled)
-            {
-                cleaner = new Cleaner(Config);
-                Log.Info($"[{SystemType.Cleaner}] Loaded");
-            }
-
-            if (Config.SCP207.Enabled)
-            {
-                scp207Yes = new SCP207Yes(Config);
-                Log.Info($"[{SystemType.SCP207System}] Loaded");
-            }
-
-            if (Config.MTFKeycard.Enabled)
-            {
-                mtfKeycardFixer = new MTFKeycardFixer();
-                Log.Info($"[{SystemType.MTFKeycardFixer}] Loaded");
-            }
-
-            if (Config.KeycardSystem.Enabled)
-            {
-                keycardSystem = new KeycardSystem(Config);
-                Log.Info($"[{SystemType.KeycardSystem}] Loaded");
-            }
-
-            if (Config.SCP3114.Enabled)
-            {
-                scp3114 = new SCP3114(Config);
-                Log.Info($"[{SystemType.SCP3114Generator}] Loaded");
-            }
-
-            if (Config.PlayerNameDisplay.Enabled) 
-            {
-                playernameDisplay = new PlayerNameDisplay(Config);
-                Log.Info($"[{SystemType.PlayerNameDisplay}] Loaded");
-            }
-
-            if (Config.SCPHealthPlus.Enabled)
-                scpHealthPlus = new SCPHealthPlus();
 
             Log.Warn("CSARCH's Plugin initialization completed.");
         
@@ -112,26 +61,26 @@ Welcome use:
 ╚══════════════════════════════════════════════════════╝
 ");
 
-            handlers = new EventRegistrar
-                (
-                Config, 
-                keycardgive, 
-                infiniteAmmo, 
-                cleaner, 
-                scp207Yes, 
-                mtfKeycardFixer, 
-                keycardSystem, 
-                scp3114,
-                scpHealthPlus,
-                playernameDisplay
-                );
-            handlers.Register();
         }
         public override void OnDisabled()
         {
             Log.Info("插件已卸载，感谢使用");
-            handlers?.Unregister();
-            base.OnDisabled();
+            try
+            {
+                StopHandlers();
+            }
+            finally
+            {
+                base.OnDisabled();
+            }
         }
+
+        private void StopHandlers()
+        {
+            EventRegistrar registeredHandlers = handlers;
+            handlers = null;
+            registeredHandlers?.Unregister();
+        }
+
     }
 }

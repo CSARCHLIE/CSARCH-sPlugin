@@ -1,0 +1,441 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using CentralAuth;
+using Cmdbinding;
+using GameCore;
+using LabApi.Events.Arguments.ServerEvents;
+using LabApi.Events.Handlers;
+using MEC;
+using Mirror;
+using Mirror.LiteNetLib4Mirror;
+using Mirror.RemoteCalls;
+using PlayerStatsSystem;
+using Security;
+using ServerOutput;
+using UnityEngine;
+
+public class CharacterClassManager : NetworkBehaviour
+{
+	public ReferenceHub _hub;
+
+	[NonSerialized]
+	public bool _godMode;
+
+	public bool _wasAnytimeAlive;
+
+	public static bool EnableSyncServerCmdBinding;
+
+	[SyncVar]
+	public string Pastebin;
+
+	[SyncVar(hook = "MaxPlayersHook")]
+	public ushort MaxPlayers;
+
+	public static bool CuffedChangeTeam;
+
+	[SyncVar]
+	public bool RoundStarted;
+
+	public RateLimit _commandRateLimit;
+
+	public bool GodMode
+	{
+		get
+		{
+			return _godMode;
+		}
+		set
+		{
+			_godMode = value;
+			_hub.playerStats.GetModule<AdminFlagsStat>().SetFlag(AdminFlags.GodMode, value);
+		}
+	}
+
+	public string NetworkPastebin
+	{
+		get
+		{
+			return Pastebin;
+		}
+		[param: In]
+		set
+		{
+			((NetworkBehaviour)this).GeneratedSyncVarSetter<string>(value, ref Pastebin, 1uL, (Action<string, string>)null);
+		}
+	}
+
+	public ushort NetworkMaxPlayers
+	{
+		get
+		{
+			return MaxPlayers;
+		}
+		[param: In]
+		set
+		{
+			((NetworkBehaviour)this).GeneratedSyncVarSetter<ushort>(value, ref MaxPlayers, 2uL, (Action<ushort, ushort>)MaxPlayersHook);
+		}
+	}
+
+	public bool NetworkRoundStarted
+	{
+		get
+		{
+			return RoundStarted;
+		}
+		[param: In]
+		set
+		{
+			((NetworkBehaviour)this).GeneratedSyncVarSetter<bool>(value, ref RoundStarted, 4uL, (Action<bool, bool>)null);
+		}
+	}
+
+	public static event Action OnRoundStarted;
+
+	public static event Action ServerOnRoundStartTriggered;
+
+	public static event Action ServerWaitingForPlayers;
+
+	public static event Action<ushort> OnMaxPlayersChanged;
+
+	public void Start()
+	{
+		_hub = ReferenceHub.GetHub((MonoBehaviour)(object)this);
+		if (!NetworkServer.active)
+		{
+			return;
+		}
+		_commandRateLimit = _hub.playerRateLimitHandler.RateLimits[1];
+		if (((NetworkBehaviour)this).isLocalPlayer)
+		{
+			ServerLogs.StartLogging();
+			FriendlyFireConfig.PauseDetector = false;
+			CustomLiteNetLib4MirrorTransport.DelayConnections = false;
+			IdleMode.PauseIdleMode = false;
+			ServerConsole.AddOutputEntry(default(RoundRestartedEntry));
+			NetworkPastebin = ConfigFile.ServerConfig.GetString("serverinfo_pastebin_id");
+			if (NetworkServer.active)
+			{
+				ServerWaitingForPlayers?.Invoke();
+				ServerEvents.OnWaitingForPlayers();
+				ServerConsole.AddLog("Waiting for players...");
+			}
+			((MonoBehaviour)this).StartCoroutine(Init());
+		}
+	}
+
+	public void Update()
+	{
+		if (((NetworkBehaviour)this).isLocalPlayer && NetworkServer.active && MaxPlayers != (ushort)CustomNetworkManager.slots)
+		{
+			NetworkMaxPlayers = (ushort)CustomNetworkManager.slots;
+		}
+	}
+
+	public void MaxPlayersHook(ushort prev, ushort cur)
+	{
+		if (prev != cur)
+		{
+			OnMaxPlayersChanged?.Invoke(cur);
+		}
+	}
+
+	public void SyncServerCmdBinding()
+	{
+		//IL_0045: Unknown result type (might be due to invalid IL or missing references)
+		if (!((NetworkBehaviour)this).isServer || !EnableSyncServerCmdBinding)
+		{
+			return;
+		}
+		foreach (Bind binding in CmdBinding.Bindings)
+		{
+			if (binding.Command.StartsWith('.') || binding.Command.StartsWith('/'))
+			{
+				TargetChangeCmdBinding(binding.Key, binding.Command);
+			}
+		}
+	}
+
+	[TargetRpc]
+	public void TargetChangeCmdBinding(KeyCode code, string cmd)
+	{
+		//IL_0007: Unknown result type (might be due to invalid IL or missing references)
+		NetworkWriterPooled val = NetworkWriterPool.Get();
+		GeneratedNetworkCode._Write_UnityEngine.KeyCode((NetworkWriter)(object)val, code);
+		NetworkWriterExtensions.WriteString((NetworkWriter)(object)val, cmd);
+		((NetworkBehaviour)this).SendTargetRPCInternal((NetworkConnection)null, "System.Void CharacterClassManager::TargetChangeCmdBinding(UnityEngine.KeyCode,System.String)", -1033122126, (NetworkWriter)(object)val, 0);
+		NetworkWriterPool.Return(val);
+	}
+
+	public IEnumerator Init()
+	{
+		if (NonFacilityCompatibility.currentSceneSettings.roundAutostart)
+		{
+			ForceRoundStart();
+		}
+		else
+		{
+			short originalTimeLeft = ConfigFile.ServerConfig.GetShort("lobby_waiting_time", 20);
+			short timeLeft = originalTimeLeft;
+			int topPlayers = 2;
+			while (RoundStart.singleton.Timer != -1)
+			{
+				if (timeLeft == -2)
+				{
+					timeLeft = originalTimeLeft;
+				}
+				int playerCount = ReferenceHub.GetPlayerCount(ClientInstanceMode.ReadyClient, ClientInstanceMode.Host, ClientInstanceMode.Dummy);
+				if (!RoundStart.LobbyLock && playerCount > 1)
+				{
+					if (playerCount > topPlayers)
+					{
+						topPlayers = playerCount;
+						if (timeLeft < originalTimeLeft)
+						{
+							do
+							{
+								timeLeft++;
+							}
+							while (timeLeft % 5 == 0 && timeLeft < originalTimeLeft);
+						}
+					}
+					else
+					{
+						timeLeft--;
+					}
+					if (playerCount >= ((CustomNetworkManager)(object)NetworkManager.singleton).ReservedMaxPlayers)
+					{
+						timeLeft = -1;
+					}
+					if (timeLeft == -1)
+					{
+						ForceRoundStart();
+					}
+				}
+				else
+				{
+					timeLeft = -2;
+				}
+				if (RoundStart.singleton.Timer != -1)
+				{
+					RoundStart.singleton.NetworkTimer = timeLeft;
+				}
+				yield return (object)new WaitForSeconds(1f);
+			}
+		}
+		NetworkRoundStarted = true;
+		ServerEvents.OnRoundStarted();
+		ServerOnRoundStartTriggered?.Invoke();
+		RpcRoundStarted();
+	}
+
+	public static bool ForceRoundStart()
+	{
+		if (!NetworkServer.active)
+		{
+			return false;
+		}
+		RoundStartingEventArgs e = new RoundStartingEventArgs();
+		ServerEvents.OnRoundStarting(e);
+		if (!e.IsAllowed)
+		{
+			return false;
+		}
+		ServerLogs.AddLog(ServerLogs.Modules.GameLogic, "Round has been started.", ServerLogs.ServerLogType.GameEvent);
+		ServerConsole.AddLog("New round has been started.");
+		RoundStart.singleton.NetworkTimer = -1;
+		RoundStart.RoundStartTimer.Restart();
+		return true;
+	}
+
+	[TargetRpc]
+	public void TargetSetDisconnectError(NetworkConnection conn, string message)
+	{
+		NetworkWriterPooled val = NetworkWriterPool.Get();
+		NetworkWriterExtensions.WriteString((NetworkWriter)(object)val, message);
+		((NetworkBehaviour)this).SendTargetRPCInternal(conn, "System.Void CharacterClassManager::TargetSetDisconnectError(Mirror.NetworkConnection,System.String)", -2106075371, (NetworkWriter)(object)val, 0);
+		NetworkWriterPool.Return(val);
+	}
+
+	[Command(channel = 4)]
+	public void CmdConfirmDisconnect()
+	{
+		NetworkWriterPooled val = NetworkWriterPool.Get();
+		((NetworkBehaviour)this).SendCommandInternal("System.Void CharacterClassManager::CmdConfirmDisconnect()", 460932189, (NetworkWriter)(object)val, 4, true);
+		NetworkWriterPool.Return(val);
+	}
+
+	public void DisconnectClient(NetworkConnection conn, string message)
+	{
+		//IL_000f: Unknown result type (might be due to invalid IL or missing references)
+		TargetSetDisconnectError(conn, message);
+		Timing.RunCoroutine(_DisconnectAfterTimeout(conn), (Segment)1);
+	}
+
+	public static IEnumerator<float> _DisconnectAfterTimeout(NetworkConnection conn)
+	{
+		for (int i = 0; i < 150; i++)
+		{
+			yield return 0f;
+		}
+		if (conn != null)
+		{
+			conn.Disconnect();
+		}
+	}
+
+	[ClientRpc]
+	public void RpcRoundStarted()
+	{
+		NetworkWriterPooled val = NetworkWriterPool.Get();
+		((NetworkBehaviour)this).SendRPCInternal("System.Void CharacterClassManager::RpcRoundStarted()", -2093950497, (NetworkWriter)(object)val, 0, true);
+		NetworkWriterPool.Return(val);
+	}
+
+	static CharacterClassManager()
+	{
+		//IL_001c: Unknown result type (might be due to invalid IL or missing references)
+		//IL_0027: Expected Obj, but got Unknown
+		//IL_003d: Unknown result type (might be due to invalid IL or missing references)
+		//IL_0047: Expected Obj, but got Unknown
+		//IL_005d: Unknown result type (might be due to invalid IL or missing references)
+		//IL_0067: Expected Obj, but got Unknown
+		//IL_007d: Unknown result type (might be due to invalid IL or missing references)
+		//IL_0087: Expected Obj, but got Unknown
+		CuffedChangeTeam = true;
+		RemoteProcedureCalls.RegisterCommand(typeof(CharacterClassManager), "System.Void CharacterClassManager::CmdConfirmDisconnect()", (RemoteCallDelegate)InvokeUserCode_CmdConfirmDisconnect, true);
+		RemoteProcedureCalls.RegisterRpc(typeof(CharacterClassManager), "System.Void CharacterClassManager::RpcRoundStarted()", (RemoteCallDelegate)InvokeUserCode_RpcRoundStarted);
+		RemoteProcedureCalls.RegisterRpc(typeof(CharacterClassManager), "System.Void CharacterClassManager::TargetChangeCmdBinding(UnityEngine.KeyCode,System.String)", (RemoteCallDelegate)InvokeUserCode_TargetChangeCmdBinding__KeyCode__String);
+		RemoteProcedureCalls.RegisterRpc(typeof(CharacterClassManager), "System.Void CharacterClassManager::TargetSetDisconnectError(Mirror.NetworkConnection,System.String)", (RemoteCallDelegate)InvokeUserCode_TargetSetDisconnectError__NetworkConnection__String);
+	}
+
+	public override bool Weaved()
+	{
+		return true;
+	}
+
+	public void UserCode_TargetChangeCmdBinding__KeyCode__String(KeyCode code, string cmd)
+	{
+	}
+
+	public static void InvokeUserCode_TargetChangeCmdBinding__KeyCode__String(NetworkBehaviour obj, NetworkReader reader, NetworkConnectionToClient senderConnection)
+	{
+		//IL_001d: Unknown result type (might be due to invalid IL or missing references)
+		if (!NetworkClient.active)
+		{
+			Debug.LogError((object)"TargetRPC TargetChangeCmdBinding called on server.");
+		}
+		else
+		{
+			((CharacterClassManager)(object)obj).UserCode_TargetChangeCmdBinding__KeyCode__String(GeneratedNetworkCode._Read_UnityEngine.KeyCode(reader), NetworkReaderExtensions.ReadString(reader));
+		}
+	}
+
+	public void UserCode_TargetSetDisconnectError__NetworkConnection__String(NetworkConnection conn, string message)
+	{
+		((CustomNetworkManager)LiteNetLib4MirrorNetworkManager.singleton).disconnectMessage = message;
+		CmdConfirmDisconnect();
+	}
+
+	public static void InvokeUserCode_TargetSetDisconnectError__NetworkConnection__String(NetworkBehaviour obj, NetworkReader reader, NetworkConnectionToClient senderConnection)
+	{
+		if (!NetworkClient.active)
+		{
+			Debug.LogError((object)"TargetRPC TargetSetDisconnectError called on server.");
+		}
+		else
+		{
+			((CharacterClassManager)(object)obj).UserCode_TargetSetDisconnectError__NetworkConnection__String(null, NetworkReaderExtensions.ReadString(reader));
+		}
+	}
+
+	public void UserCode_CmdConfirmDisconnect()
+	{
+		NetworkConnectionToClient connectionToClient = ((NetworkBehaviour)this).connectionToClient;
+		if (connectionToClient != null)
+		{
+			((NetworkConnection)connectionToClient).Disconnect();
+		}
+	}
+
+	public static void InvokeUserCode_CmdConfirmDisconnect(NetworkBehaviour obj, NetworkReader reader, NetworkConnectionToClient senderConnection)
+	{
+		if (!NetworkServer.active)
+		{
+			Debug.LogError((object)"Command CmdConfirmDisconnect called on client.");
+		}
+		else
+		{
+			((CharacterClassManager)(object)obj).UserCode_CmdConfirmDisconnect();
+		}
+	}
+
+	public void UserCode_RpcRoundStarted()
+	{
+		OnRoundStarted?.Invoke();
+	}
+
+	public static void InvokeUserCode_RpcRoundStarted(NetworkBehaviour obj, NetworkReader reader, NetworkConnectionToClient senderConnection)
+	{
+		if (!NetworkClient.active)
+		{
+			Debug.LogError((object)"RPC RpcRoundStarted called on server.");
+		}
+		else
+		{
+			((CharacterClassManager)(object)obj).UserCode_RpcRoundStarted();
+		}
+	}
+
+	public override void SerializeSyncVars(NetworkWriter writer, bool forceAll)
+	{
+		((NetworkBehaviour)this).SerializeSyncVars(writer, forceAll);
+		if (forceAll)
+		{
+			NetworkWriterExtensions.WriteString(writer, Pastebin);
+			NetworkWriterExtensions.WriteUShort(writer, MaxPlayers);
+			NetworkWriterExtensions.WriteBool(writer, RoundStarted);
+			return;
+		}
+		NetworkWriterExtensions.WriteULong(writer, ((NetworkBehaviour)this).syncVarDirtyBits);
+		if ((((NetworkBehaviour)this).syncVarDirtyBits & 1L) != 0L)
+		{
+			NetworkWriterExtensions.WriteString(writer, Pastebin);
+		}
+		if ((((NetworkBehaviour)this).syncVarDirtyBits & 2L) != 0L)
+		{
+			NetworkWriterExtensions.WriteUShort(writer, MaxPlayers);
+		}
+		if ((((NetworkBehaviour)this).syncVarDirtyBits & 4L) != 0L)
+		{
+			NetworkWriterExtensions.WriteBool(writer, RoundStarted);
+		}
+	}
+
+	public override void DeserializeSyncVars(NetworkReader reader, bool initialState)
+	{
+		((NetworkBehaviour)this).DeserializeSyncVars(reader, initialState);
+		if (initialState)
+		{
+			((NetworkBehaviour)this).GeneratedSyncVarDeserialize<string>(ref Pastebin, (Action<string, string>)null, NetworkReaderExtensions.ReadString(reader));
+			((NetworkBehaviour)this).GeneratedSyncVarDeserialize<ushort>(ref MaxPlayers, (Action<ushort, ushort>)MaxPlayersHook, NetworkReaderExtensions.ReadUShort(reader));
+			((NetworkBehaviour)this).GeneratedSyncVarDeserialize<bool>(ref RoundStarted, (Action<bool, bool>)null, NetworkReaderExtensions.ReadBool(reader));
+			return;
+		}
+		long num = (long)NetworkReaderExtensions.ReadULong(reader);
+		if ((num & 1L) != 0L)
+		{
+			((NetworkBehaviour)this).GeneratedSyncVarDeserialize<string>(ref Pastebin, (Action<string, string>)null, NetworkReaderExtensions.ReadString(reader));
+		}
+		if ((num & 2L) != 0L)
+		{
+			((NetworkBehaviour)this).GeneratedSyncVarDeserialize<ushort>(ref MaxPlayers, (Action<ushort, ushort>)MaxPlayersHook, NetworkReaderExtensions.ReadUShort(reader));
+		}
+		if ((num & 4L) != 0L)
+		{
+			((NetworkBehaviour)this).GeneratedSyncVarDeserialize<bool>(ref RoundStarted, (Action<bool, bool>)null, NetworkReaderExtensions.ReadBool(reader));
+		}
+	}
+}

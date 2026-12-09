@@ -1,0 +1,765 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using InventorySystem.Items.Autosync;
+using InventorySystem.Items.Firearms.Attachments;
+using InventorySystem.Items.Firearms.Modules.Misc;
+using InventorySystem.Items.Firearms.ShotEvents;
+using LabApi.Events.Arguments.PlayerEvents;
+using LabApi.Events.Handlers;
+using Mirror;
+using UnityEngine;
+
+namespace InventorySystem.Items.Firearms.Modules;
+
+public class AutomaticActionModule : ModuleBase, IActionModule, IAmmoContainerModule, IBusyIndicatorModule, IDisplayableAmmoProviderModule, IInspectPreventerModule
+{
+	public enum MessageHeader
+	{
+		CmdShoot,
+		RpcPublicSync,
+		RpcResponse,
+		RpcFire,
+		RpcDryFire,
+		RpcNewPlayerSync,
+		RpcRejectionReason
+	}
+
+	[Flags]
+	public enum SyncDataFlags : byte
+	{
+		None = 0,
+		AmmoChamberedBit0 = 1,
+		AmmoChamberedBit1 = 2,
+		AmmoChamberedBit2 = 4,
+		AmmoChamberedBit3 = 8,
+		Cocked = 0x10,
+		BoltLocked = 0x20,
+		AmmoChamberedFilter = AmmoChamberedBit0 | AmmoChamberedBit1 | AmmoChamberedBit2 | AmmoChamberedBit3
+	}
+
+	public readonly struct ShotRequest
+	{
+		public readonly int PredictedReserve;
+
+		public readonly byte CorrectionVersion;
+
+		public readonly ShotBacktrackData BacktrackData;
+
+		public ShotRequest(AutomaticActionModule mod)
+		{
+			PredictedReserve = mod._clientAmmo.Value;
+			CorrectionVersion = mod._clientCorrectionVersion;
+			BacktrackData = new ShotBacktrackData(mod.Firearm);
+		}
+
+		public ShotRequest(NetworkReader reader)
+		{
+			PredictedReserve = reader.ReadByte();
+			CorrectionVersion = reader.ReadByte();
+			BacktrackData = new ShotBacktrackData(reader);
+		}
+
+		public void Write(NetworkWriter writer)
+		{
+			writer.WriteSubheader(MessageHeader.CmdShoot);
+			writer.WriteByte((byte)PredictedReserve);
+			writer.WriteByte(CorrectionVersion);
+			writer.WriteBacktrackData(BacktrackData);
+		}
+	}
+
+	[Serializable]
+	public struct GunshotDefinition
+	{
+		public AudioClip[] RandomSounds;
+
+		[Tooltip("Value provided in ShotClipIdOverride. Zero if no attachments.")]
+		public int ClipId;
+
+		[Tooltip("This gunshot sound will only be used if number of chambers fired is greater or equal to this amount.")]
+		[Range(1f, 16f)]
+		public int MinChamberedRounds;
+
+		[Tooltip("This gunshot sound will only be used if number of chambers fired is less or equal to this amount.")]
+		[Range(1f, 16f)]
+		public int MaxChamberedRounds;
+	}
+
+	public enum RejectionReason
+	{
+		TimedOut = 1,
+		ModuleBusy,
+		NotCocked,
+		BoltLocked
+	}
+
+	public static readonly Dictionary<ushort, SyncDataFlags> ReceivedFlags = new Dictionary<ushort, SyncDataFlags>();
+
+	public const int MaxChambers = 16;
+
+	public readonly Stopwatch _totalTimeStopwatch = Stopwatch.StartNew();
+
+	public readonly FullAutoShotsQueue<ShotRequest> _serverQueuedRequests = new FullAutoShotsQueue<ShotRequest>((ShotRequest x) => x.BacktrackData);
+
+	public readonly Queue<float> _clientQueuedShots = new Queue<float>();
+
+	public readonly FullAutoRateLimiter _clientRateLimiter = new FullAutoRateLimiter();
+
+	public ClientPredictedValue<int> _clientChambered;
+
+	public ClientPredictedValue<int> _clientAmmo;
+
+	public ClientPredictedValue<bool> _clientCocked;
+
+	public ClientPredictedValue<bool> _clientBoltLock;
+
+	public byte _clientCorrectionVersion;
+
+	public int _serverChambered;
+
+	public bool _serverCocked;
+
+	public bool _serverBoltLocked;
+
+	[SerializeField]
+	public GunshotDefinition[] _gunshotSounds;
+
+	[SerializeField]
+	public AudioClip _dryfireSound;
+
+	[SerializeField]
+	public AnimatorConditionalOverride _boltLockOverrideLayers;
+
+	[field: SerializeField]
+	public virtual float BaseFireRate { get; set; }
+
+	[field: SerializeField]
+	public float BoltTravelTime { get; set; }
+
+	[field: SerializeField]
+	public bool MagLocksBolt { get; set; }
+
+	[field: SerializeField]
+	public bool OpenBolt { get; set; }
+
+	[field: SerializeField]
+	[field: Range(1f, 16f)]
+	public int ChamberSize { get; set; }
+
+	public bool Cocked
+	{
+		get
+		{
+			if (!IsServer)
+			{
+				return SyncCocked;
+			}
+			return _serverCocked;
+		}
+		set
+		{
+			_serverCocked = value;
+		}
+	}
+
+	public bool BoltLocked
+	{
+		get
+		{
+			if (!IsServer)
+			{
+				return SyncBoltLocked;
+			}
+			return _serverBoltLocked;
+		}
+		set
+		{
+			_serverBoltLocked = value;
+		}
+	}
+
+	public int AmmoStored
+	{
+		get
+		{
+			if (!IsServer)
+			{
+				return SyncAmmoChambered;
+			}
+			return _serverChambered;
+		}
+		set
+		{
+			_serverChambered = value;
+		}
+	}
+
+	public bool IsBusy
+	{
+		get
+		{
+			if (_serverQueuedRequests.Idle)
+			{
+				return !_clientRateLimiter.Ready;
+			}
+			return true;
+		}
+	}
+
+	public float DisplayCyclicRate => BaseFireRate * Firearm.AttachmentsValue(AttachmentParam.FireRateMultiplier);
+
+	public int AmmoMax => AmmoStored;
+
+	public DisplayAmmoValues PredictedDisplayAmmo => new DisplayAmmoValues(_clientAmmo.Value, _clientChambered.Value);
+
+	public bool InspectionAllowed
+	{
+		get
+		{
+			if (IsBusy)
+			{
+				if (_clientChambered.Value == 0)
+				{
+					return _clientAmmo.Value == 0;
+				}
+				return false;
+			}
+			return true;
+		}
+	}
+
+	public bool IsLoaded
+	{
+		get
+		{
+			if (!OpenBolt)
+			{
+				return AmmoStored > 0;
+			}
+			return PrimaryAmmoContainer.AmmoStored > 0;
+		}
+	}
+
+	public float TimeBetweenShots => 1f / DisplayCyclicRate;
+
+	public float CurTime => (float)_totalTimeStopwatch.Elapsed.TotalSeconds;
+
+	public SyncDataFlags CurSyncFlags
+	{
+		get
+		{
+			if (!ReceivedFlags.TryGetValue(ItemSerial, out var value))
+			{
+				return SyncDataFlags.None;
+			}
+			return value;
+		}
+	}
+
+	public int SyncAmmoChambered => (int)(CurSyncFlags & SyncDataFlags.AmmoChamberedFilter);
+
+	public bool SyncBoltLocked => (CurSyncFlags & SyncDataFlags.BoltLocked) != 0;
+
+	public bool SyncCocked => (CurSyncFlags & SyncDataFlags.Cocked) != 0;
+
+	public bool MagInserted
+	{
+		get
+		{
+			if (Firearm.TryGetModule<IMagazineControllerModule>(out var module))
+			{
+				return module.MagazineInserted;
+			}
+			return true;
+		}
+	}
+
+	public IPrimaryAmmoContainerModule PrimaryAmmoContainer
+	{
+		get
+		{
+			if (!Firearm.TryGetModule<IPrimaryAmmoContainerModule>(out var module))
+			{
+				throw new InvalidOperationException("Automatic weapons must have a designated primary ammo container.");
+			}
+			return module;
+		}
+	}
+
+	public static event Action<ushort> OnSyncDataReceived;
+
+	public static void DecodeSyncFlags(ushort serial, out int ammoChambered, out bool boltLocked, out bool cocked)
+	{
+		if (!ReceivedFlags.TryGetValue(serial, out var value))
+		{
+			value = SyncDataFlags.None;
+		}
+		ammoChambered = (int)(value & SyncDataFlags.AmmoChamberedFilter);
+		boltLocked = (value & SyncDataFlags.BoltLocked) != 0;
+		cocked = (value & SyncDataFlags.Cocked) != 0;
+	}
+
+	[ExposedFirearmEvent]
+	public void ServerCycleAction()
+	{
+		if (IsServer)
+		{
+			Cocked = true;
+			if (!OpenBolt)
+			{
+				int num = Mathf.Min(PrimaryAmmoContainer.AmmoStored, ChamberSize - AmmoStored);
+				AmmoStored += num;
+				PrimaryAmmoContainer.ServerModifyAmmo(-num);
+				BoltLocked = AmmoStored == 0 && MagLocksBolt && MagInserted;
+			}
+			ServerResync();
+		}
+	}
+
+	[ExposedFirearmEvent]
+	public void ServerUnloadChambered()
+	{
+		if (IsServer && Firearm.TryGetModule<IPrimaryAmmoContainerModule>(out var module))
+		{
+			Firearm.OwnerInventory.ServerAddAmmo(module.AmmoType, AmmoStored);
+			AmmoStored = 0;
+			ServerResync();
+		}
+	}
+
+	public void ServerLockBolt()
+	{
+		BoltLocked = true;
+		ServerResync();
+	}
+
+	public override void ServerProcessCmd(NetworkReader reader)
+	{
+		base.ServerProcessCmd(reader);
+		byte b = reader.ReadByte();
+		if (!PrimaryActionBlocked && b == 0)
+		{
+			_serverQueuedRequests.Enqueue(new ShotRequest(reader));
+		}
+	}
+
+	public override void ClientProcessRpcInstance(NetworkReader reader)
+	{
+		base.ClientProcessRpcInstance(reader);
+		switch ((MessageHeader)reader.ReadByte())
+		{
+		case MessageHeader.RpcResponse:
+			ClientApplyResponse(reader);
+			break;
+		case MessageHeader.RpcFire:
+			if (IsSpectator)
+			{
+				PlayFireAnims(dryFire: false);
+			}
+			break;
+		case MessageHeader.RpcDryFire:
+			if (IsSpectator)
+			{
+				PlayFireAnims(dryFire: true);
+			}
+			break;
+		}
+	}
+
+	public override void ClientProcessRpcTemplate(NetworkReader reader, ushort serial)
+	{
+		base.ClientProcessRpcTemplate(reader, serial);
+		switch ((MessageHeader)reader.ReadByte())
+		{
+		case MessageHeader.RpcNewPlayerSync:
+			while (reader.Remaining > 0)
+			{
+				serial = NetworkReaderExtensions.ReadUShort(reader);
+				ReadSyncData();
+			}
+			break;
+		case MessageHeader.RpcPublicSync:
+			ReadSyncData();
+			break;
+		case MessageHeader.RpcFire:
+		{
+			int num = reader.ReadByte();
+			for (int i = 0; i < num; i++)
+			{
+				ShotEventManager.Trigger(new BulletShotEvent(new ItemIdentifier(Firearm.ItemTypeId, serial), i));
+			}
+			break;
+		}
+		case MessageHeader.RpcRejectionReason:
+		{
+			byte b = reader.ReadByte();
+			byte b2 = reader.ReadByte();
+			Debug.Log((object)("Shot has been rejected by server. Error code: " + b + "." + b2));
+			break;
+		}
+		case MessageHeader.RpcResponse:
+		case MessageHeader.RpcDryFire:
+			break;
+		}
+		void ReadSyncData()
+		{
+			if (reader.Remaining == 0)
+			{
+				Debug.LogError((object)string.Format("Failed to deserialize {0} of {1} with serial {2}.", "AutomaticActionModule", Firearm.ItemTypeId, serial));
+			}
+			else
+			{
+				ReceivedFlags[serial] = (SyncDataFlags)reader.ReadByte();
+				OnSyncDataReceived?.Invoke(serial);
+			}
+		}
+	}
+
+	public void ServerResync()
+	{
+		SyncDataFlags syncData = (SyncDataFlags)AmmoStored;
+		if (Cocked)
+		{
+			syncData |= SyncDataFlags.Cocked;
+		}
+		if (BoltLocked)
+		{
+			syncData |= SyncDataFlags.BoltLocked;
+		}
+		SendRpc((NetworkWriter writer) =>
+		{
+			writer.WriteSubheader(MessageHeader.RpcPublicSync);
+			writer.WriteByte((byte)syncData);
+		});
+	}
+
+	public override void OnClientReady()
+	{
+		base.OnClientReady();
+		ReceivedFlags.Clear();
+	}
+
+	public override void OnInit()
+	{
+		base.OnInit();
+		_clientChambered = new ClientPredictedValue<int>(() => SyncAmmoChambered);
+		_clientCocked = new ClientPredictedValue<bool>(() => SyncCocked);
+		_clientBoltLock = new ClientPredictedValue<bool>(() => SyncBoltLocked);
+		_clientAmmo = new ClientPredictedValue<int>(() => PrimaryAmmoContainer.AmmoStored);
+		if (Firearm.TryGetModule<AudioModule>(out var module))
+		{
+			module.RegisterClip(_dryfireSound);
+			GunshotDefinition[] gunshotSounds = _gunshotSounds;
+			for (int num = 0; num < gunshotSounds.Length; num++)
+			{
+				gunshotSounds[num].RandomSounds.ForEach(module.RegisterClip);
+			}
+		}
+	}
+
+	public override void OnAdded()
+	{
+		base.OnAdded();
+		if (IsServer)
+		{
+			FullAutoShotsQueue<ShotRequest> serverQueuedRequests = _serverQueuedRequests;
+			serverQueuedRequests.OnRequestTimedOut = (Action<ShotRequest>)Delegate.Combine(serverQueuedRequests.OnRequestTimedOut, new Action<ShotRequest>(ServerOnRequestTimedOut));
+			BoltLocked = SyncBoltLocked;
+			Cocked = SyncCocked;
+			AmmoStored = SyncAmmoChambered;
+			ServerResync();
+		}
+	}
+
+	public override void OnHolstered()
+	{
+		base.OnHolstered();
+		if (IsServer && !MagInserted)
+		{
+			BoltLocked = false;
+			ServerResync();
+		}
+	}
+
+	public override void EquipUpdate()
+	{
+		base.EquipUpdate();
+		if (IsControllable)
+		{
+			ProcessInput();
+			ProcessClientShots();
+		}
+		if (IsServer)
+		{
+			UpdateServer();
+		}
+		Firearm.AnimSetBool(FirearmAnimatorHashes.IsCocked, IsLocalPlayer ? _clientCocked.Value : Cocked, checkIfExists: true);
+		Firearm.AnimSetBool(FirearmAnimatorHashes.IsBoltLocked, IsLocalPlayer ? _clientBoltLock.Value : BoltLocked, checkIfExists: true);
+		Firearm.AnimSetInt(FirearmAnimatorHashes.ChamberedAmmo, IsLocalPlayer ? _clientChambered.Value : AmmoStored, checkIfExists: true);
+		Firearm.AnimSetInt(FirearmAnimatorHashes.PredictedActionAmmo, _clientAmmo.Value, checkIfExists: true);
+		_boltLockOverrideLayers.Update(Firearm, _clientBoltLock.Value || BoltLocked);
+	}
+
+	public override void ServerOnPlayerConnected(ReferenceHub hub, bool firstModule)
+	{
+		base.ServerOnPlayerConnected(hub, firstModule);
+		if (!firstModule)
+		{
+			return;
+		}
+		SendRpc(hub, (NetworkWriter writer) =>
+		{
+			writer.WriteSubheader(MessageHeader.RpcNewPlayerSync);
+			foreach (KeyValuePair<ushort, SyncDataFlags> receivedFlag in ReceivedFlags)
+			{
+				if (receivedFlag.Value != SyncDataFlags.None)
+				{
+					NetworkWriterExtensions.WriteUShort(writer, receivedFlag.Key);
+					writer.WriteByte((byte)receivedFlag.Value);
+				}
+			}
+		});
+	}
+
+	public virtual void OnTriggerHeld()
+	{
+		if (_clientCocked.Value && _clientRateLimiter.Ready)
+		{
+			_clientRateLimiter.Trigger(TimeBetweenShots);
+			_clientQueuedShots.Enqueue(CurTime + BoltTravelTime);
+		}
+	}
+
+	public void ProcessInput()
+	{
+		_clientRateLimiter.Update();
+		if (Firearm.TryGetModule<ITriggerControllerModule>(out var module) && module.TriggerHeld)
+		{
+			OnTriggerHeld();
+		}
+	}
+
+	public void ProcessClientShots()
+	{
+		if (_clientQueuedShots.Count == 0 || _clientQueuedShots.Peek() > CurTime)
+		{
+			return;
+		}
+		_clientQueuedShots.Dequeue();
+		if (!_clientCocked.Value || _clientBoltLock.Value)
+		{
+			return;
+		}
+		int num = Mathf.Min((OpenBolt ? _clientAmmo : _clientChambered).Value, ChamberSize);
+		if (num > 0)
+		{
+			for (int i = 0; i < num; i++)
+			{
+				ShotEventManager.Trigger(new BulletShotEvent(new ItemIdentifier(Firearm), i));
+			}
+			if (!NetworkServer.active)
+			{
+				PlayFire(num);
+			}
+			int num2 = Mathf.Min(_clientAmmo.Value, ChamberSize);
+			_clientChambered.Value = ((!OpenBolt) ? num2 : 0);
+			_clientAmmo.Value -= num2;
+			_clientCocked.Value = true;
+			if (num2 == 0 && MagLocksBolt && MagInserted)
+			{
+				_clientBoltLock.Value = true;
+			}
+		}
+		else
+		{
+			PlayDryFire();
+			_clientCocked.Value = false;
+		}
+		ShotRequest shotRequest = new ShotRequest(this);
+		SendCmd(((ShotRequest)shotRequest).Write);
+	}
+
+	public void UpdateServer()
+	{
+		_serverQueuedRequests.Update();
+		if (!_serverQueuedRequests.TryDequeue(out var dequeued))
+		{
+			return;
+		}
+		if (!Cocked)
+		{
+			ServerSendRejection(RejectionReason.NotCocked, 0);
+			return;
+		}
+		if (BoltLocked)
+		{
+			ServerSendRejection(RejectionReason.BoltLocked, 0);
+			return;
+		}
+		ModuleBase[] modules = Firearm.Modules;
+		foreach (ModuleBase moduleBase in modules)
+		{
+			if (moduleBase is IBusyIndicatorModule { IsBusy: not false } && !((Object)(object)moduleBase == (Object)(object)this))
+			{
+				ServerSendRejection(RejectionReason.ModuleBusy, moduleBase.SyncId);
+				return;
+			}
+		}
+		if (AmmoStored > 0 || (OpenBolt && PrimaryAmmoContainer.AmmoStored > 0))
+		{
+			PlayerShootingWeaponEventArgs e = new PlayerShootingWeaponEventArgs(Firearm.Owner, Firearm);
+			PlayerEvents.OnShootingWeapon(e);
+			if (!e.IsAllowed)
+			{
+				return;
+			}
+			dequeued.BacktrackData.ProcessShot(Firearm, ServerShoot);
+			PlayerEvents.OnShotWeapon(new PlayerShotWeaponEventArgs(Firearm.Owner, Firearm));
+		}
+		else
+		{
+			PlayerDryFiringWeaponEventArgs e2 = new PlayerDryFiringWeaponEventArgs(Firearm.Owner, Firearm);
+			PlayerEvents.OnDryFiringWeapon(e2);
+			if (!e2.IsAllowed)
+			{
+				return;
+			}
+			Cocked = false;
+			PlayDryFire();
+			ServerResync();
+			SendRpc((NetworkWriter x) =>
+			{
+				x.WriteSubheader(MessageHeader.RpcDryFire);
+			});
+			PlayerEvents.OnDryFiredWeapon(new PlayerDryFiredWeaponEventArgs(Firearm.Owner, Firearm));
+		}
+		ServerSendResponse(dequeued);
+	}
+
+	public void ClientApplyResponse(NetworkReader reader)
+	{
+		byte b = reader.ReadByte();
+		bool flag = NetworkReaderExtensions.ReadBool(reader);
+		int num = NetworkReaderExtensions.ReadShort(reader);
+		_clientCocked.Value &= flag;
+		if (num != 0 && b == _clientCorrectionVersion)
+		{
+			_clientCorrectionVersion++;
+			_clientAmmo.Value -= num;
+		}
+	}
+
+	public void ServerOnRequestTimedOut(ShotRequest request)
+	{
+		ServerSendResponse(request);
+		ServerSendRejection(RejectionReason.TimedOut, 0);
+	}
+
+	public void ServerSendResponse(ShotRequest request)
+	{
+		SendRpc((NetworkWriter writer) =>
+		{
+			writer.WriteSubheader(MessageHeader.RpcResponse);
+			int num = request.PredictedReserve - PrimaryAmmoContainer.AmmoStored;
+			writer.WriteByte(request.CorrectionVersion);
+			NetworkWriterExtensions.WriteBool(writer, Cocked);
+			NetworkWriterExtensions.WriteShort(writer, (short)num);
+		}, toAll: false);
+	}
+
+	public void ServerSendRejection(RejectionReason reason, byte errorCode = 0)
+	{
+		SendRpc((NetworkWriter writer) =>
+		{
+			writer.WriteSubheader(MessageHeader.RpcRejectionReason);
+			writer.WriteSubheader(reason);
+			writer.WriteByte(errorCode);
+		}, toAll: false);
+	}
+
+	public void ServerShoot(ReferenceHub primaryTarget)
+	{
+		int ammoToFire;
+		if (OpenBolt)
+		{
+			ammoToFire = Mathf.Min(PrimaryAmmoContainer.AmmoStored, ChamberSize);
+			PrimaryAmmoContainer.ServerModifyAmmo(-ammoToFire);
+		}
+		else
+		{
+			ammoToFire = AmmoStored;
+			AmmoStored = 0;
+		}
+		_serverQueuedRequests.Trigger(TimeBetweenShots);
+		SendRpc((ReferenceHub ply) => ply != Firearm.Owner, (NetworkWriter writer) =>
+		{
+			writer.WriteSubheader(MessageHeader.RpcFire);
+			writer.WriteByte((byte)ammoToFire);
+		});
+		PlayFire(ammoToFire);
+		ServerCycleAction();
+		if (Firearm.TryGetModule<IHitregModule>(out var module))
+		{
+			for (int num = 0; num < ammoToFire; num++)
+			{
+				module.Fire(primaryTarget, new BulletShotEvent(new ItemIdentifier(Firearm), num));
+			}
+		}
+	}
+
+	public void PlayDryFire()
+	{
+		PlayFireAnims(dryFire: true);
+		if (Firearm.TryGetModule<AudioModule>(out var module))
+		{
+			module.PlayNormal(_dryfireSound);
+		}
+	}
+
+	public void PlayFire(int chambersFired)
+	{
+		PlayFireAnims(dryFire: false);
+		if (!Firearm.TryGetModule<AudioModule>(out var module))
+		{
+			return;
+		}
+		int num = (int)Firearm.AttachmentsValue(AttachmentParam.ShotClipIdOverride);
+		GunshotDefinition[] gunshotSounds = _gunshotSounds;
+		for (int i = 0; i < gunshotSounds.Length; i++)
+		{
+			GunshotDefinition gunshotDefinition = gunshotSounds[i];
+			if (gunshotDefinition.ClipId == num && gunshotDefinition.MinChamberedRounds <= chambersFired && gunshotDefinition.MaxChamberedRounds >= chambersFired)
+			{
+				module.PlayGunshot(gunshotDefinition.RandomSounds.RandomItem());
+				break;
+			}
+		}
+	}
+
+	public void PlayFireAnims(bool dryFire)
+	{
+		Firearm.AnimSetFloat(FirearmAnimatorHashes.Random, Random.value, checkIfExists: true);
+		if (dryFire)
+		{
+			Firearm.AnimSetTrigger(FirearmAnimatorHashes.DryFire, checkIfExists: true);
+			return;
+		}
+		Firearm.AnimSetTrigger(FirearmAnimatorHashes.Fire);
+		Firearm.AnimSetTrigger(FirearmAnimatorHashes.ReleaseHammer, checkIfExists: true);
+	}
+
+	public int GetAmmoStoredForSerial(ushort serial)
+	{
+		if (!ReceivedFlags.TryGetValue(serial, out var value))
+		{
+			return 0;
+		}
+		return (int)(value & SyncDataFlags.AmmoChamberedFilter);
+	}
+
+	public DisplayAmmoValues GetDisplayAmmoForSerial(ushort serial)
+	{
+		return new DisplayAmmoValues(0, GetAmmoStoredForSerial(serial));
+	}
+}
