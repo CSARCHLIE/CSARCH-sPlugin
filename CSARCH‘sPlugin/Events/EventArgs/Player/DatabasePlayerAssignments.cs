@@ -104,7 +104,7 @@ namespace CSARCHsPlugins.Events.EventArgs.Player
             }
 
             string color = profile?.BadgeColor?.Trim().ToLowerInvariant();
-            if (string.IsNullOrEmpty(color) || !player.ReferenceHub.serverRoles.NamedColors.Any(c => c.Name == color))
+            if (string.IsNullOrEmpty(color) || !ServerRoleColors.ColorsByName.ContainsKey(color))
                 color = "default";
 
             bool canSetBadge = badge != null && !player.BadgeHidden && player.GlobalBadge == null &&

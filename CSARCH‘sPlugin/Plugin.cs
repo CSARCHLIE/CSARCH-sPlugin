@@ -10,7 +10,7 @@ namespace CSARCHsPlugins
         public override string Name => "CSARCH's Plugin";
         public override string Prefix => "CSARCH's Plugin";
         public override Version Version => typeof(Plugin).Assembly.GetName().Version;
-        public override Version RequiredExiledVersion => new Version(9, 15, 3);
+        public override Version RequiredExiledVersion => new Version(10, 0, 0);
         private EventRegistrar handlers;
 
         public override void OnEnabled()

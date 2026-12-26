@@ -106,7 +106,7 @@ pre_round_lobby:
 - D 级、科学家和设施保安成功撤离得 20 分。保安在原版撤离区成功撤离后转换为九尾狐列兵。
 - 按目标等级计算每级所需积分。Lv.20 为 1000 分，Lv.21 为 1075 分，Lv.50 为 3250 分，Lv.51 为 3345 分，Lv.100 为 8000 分，Lv.101 为 8120 分。
 - SQL Server 暂时断开时，奖励先留在 EXILED 配置目录下的 `CSARCH.PlayerProgression/<端口>/`，重新连通后自动补写。连接尚未配置或等级尚未查出时 HUD 显示 `Lv.？`。
-- 将 RueI 官方发布的 `RueI.dll` 装入 LabAPI 插件目录，将本插件装入 EXILED 插件目录。候场、控制台聊天和玩家 HUD 都通过 RueI 显示。
+- 将本项目针对 Northwood.SCPSL 重新编译的 `lib/RueI.dll` 装入 LabAPI 插件目录，将本插件装入 EXILED 插件目录。候场、控制台聊天和玩家 HUD 都通过 RueI 显示。
 
 ---
 
@@ -128,7 +128,7 @@ public bool IsEnabled { get; set; } = true;
 ## 📌 环境
 
 - SCP:SL
-- EXILED 9.15.2 和 RueI 3.1.2
+- EXILED 10.0.0-beta1 和 RueI 兼容构建（基于本地 `work/ruei-3.1.2` 源码，使用 LabApi 2.0 和 InventorySystem.Items）
 - .NET Framework 4.8.1
 - C# 7.3
 

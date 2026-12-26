@@ -6,9 +6,7 @@ using System.Reflection;
 using HarmonyLib;
 using LightContainmentZoneDecontamination;
 using MEC;
-using UnityEngine;
 using DecontaminationController = LightContainmentZoneDecontamination.DecontaminationController;
-using DecontaminationPhase = LightContainmentZoneDecontamination.DecontaminationController.DecontaminationPhase;
 using ExiledLog = Exiled.API.Features.Log;
 
 namespace CSARCHsPlugins.Events.EventArgs.Server
@@ -28,6 +26,7 @@ namespace CSARCHsPlugins.Events.EventArgs.Server
         private CoroutineHandle debugCoroutine;
         private DecontaminationController controller;
         private DecontaminationPhase[] originalPhases;
+        private float[] originalTriggers;
         private bool isInitialized;
         private bool isRoundActive;
         private bool hasHandledRoundStart;
@@ -45,12 +44,12 @@ namespace CSARCHsPlugins.Events.EventArgs.Server
             instance = this;
             try
             {
-                MethodInfo getter = AccessTools.PropertyGetter(typeof(DecontaminationController), nameof(DecontaminationController.GetServerTime));
+                MethodInfo getter = AccessTools.PropertyGetter(typeof(DecontaminationController), nameof(DecontaminationController.ElapsedTime));
                 if (getter == null)
-                    throw new MissingMethodException(typeof(DecontaminationController).FullName, "get_GetServerTime");
+                    throw new MissingMethodException(typeof(DecontaminationController).FullName, "get_ElapsedTime");
 
                 harmony = new Harmony(HarmonyId);
-                MethodInfo prefix = typeof(Lcz15min).GetMethod(nameof(GetServerTimePrefix), BindingFlags.NonPublic | BindingFlags.Static);
+                MethodInfo prefix = typeof(Lcz15min).GetMethod(nameof(ElapsedTimePrefix), BindingFlags.NonPublic | BindingFlags.Static);
                 harmony.Patch(getter, prefix: new HarmonyMethod(prefix));
                 isInitialized = true;
                 ExiledLog.Info("[LCZ15Min] Real-time decontamination timing patch installed.");
@@ -120,7 +119,7 @@ namespace CSARCHsPlugins.Events.EventArgs.Server
                 return;
             }
 
-            if (currentController.DecontaminationOverride != DecontaminationController.DecontaminationStatus.None)
+            if (currentController.DecontaminationOverride != DecontaminationStatus.Countdown)
             {
                 ExiledLog.Warn("[LCZ15Min] Native decontamination is already disabled or forced; respecting the administrator's setting.");
                 return;
@@ -197,8 +196,8 @@ namespace CSARCHsPlugins.Events.EventArgs.Server
 
             for (int i = 0; i < phases.Length; i++)
             {
-                if (!IsFinite(phases[i].TimeTrigger) ||
-                    !Enum.IsDefined(typeof(DecontaminationController.DecontaminationPhase.PhaseFunction), phases[i].Function) ||
+                if (phases[i] == null || !IsFinite(phases[i].TimeTrigger) ||
+                    !Enum.IsDefined(typeof(PhaseFunction), phases[i].Function) ||
                     (i > 0 && phases[i].TimeTrigger <= phases[i - 1].TimeTrigger))
                 {
                     error = $"Native phase {i} has invalid, unordered, or unsupported timing/function data.";
@@ -206,13 +205,13 @@ namespace CSARCHsPlugins.Events.EventArgs.Server
                 }
             }
 
-            if (phases[phases.Length - 1].Function != DecontaminationController.DecontaminationPhase.PhaseFunction.Final)
+            if (phases[phases.Length - 1].Function != PhaseFunction.Final)
             {
                 error = "The final native phase is not the original Final phase; refusing to alter the timeline.";
                 return false;
             }
 
-            if (!phases.Take(phases.Length - 1).Any(phase => phase.Function == DecontaminationController.DecontaminationPhase.PhaseFunction.OpenCheckpoints))
+            if (!phases.Take(phases.Length - 1).Any(phase => phase.Function == PhaseFunction.OpenCheckpoints))
             {
                 error = "No original OpenCheckpoints phase was found; refusing to risk removing automatic checkpoint opening.";
                 return false;
@@ -242,20 +241,15 @@ namespace CSARCHsPlugins.Events.EventArgs.Server
 
             controller = currentController;
             DecontaminationPhase[] phases = currentController.DecontaminationPhases;
-            originalPhases = phases == null ? null : (DecontaminationPhase[])phases.Clone();
+            originalPhases = phases;
+            originalTriggers = phases?.Select(phase => phase?.TimeTrigger ?? float.NaN).ToArray();
         }
 
         private static void ApplyTargetTriggers(DecontaminationController targetController, float[] targetTriggers)
         {
-            DecontaminationPhase[] updatedPhases = (DecontaminationPhase[])targetController.DecontaminationPhases.Clone();
-            for (int i = 0; i < updatedPhases.Length; i++)
-            {
-                DecontaminationPhase phase = updatedPhases[i];
-                phase.TimeTrigger = targetTriggers[i];
-                updatedPhases[i] = phase;
-            }
+            for (int i = 0; i < targetTriggers.Length; i++)
+                targetController.DecontaminationPhases[i].TimeTrigger = targetTriggers[i];
 
-            targetController.DecontaminationPhases = updatedPhases;
             for (int i = 0; i < targetTriggers.Length; i++)
             {
                 if (Math.Abs(targetController.DecontaminationPhases[i].TimeTrigger - targetTriggers[i]) > 0.01f)
@@ -278,7 +272,9 @@ namespace CSARCHsPlugins.Events.EventArgs.Server
             {
                 try
                 {
-                    controller.DecontaminationPhases = (DecontaminationPhase[])originalPhases.Clone();
+                    for (int i = 0; i < originalPhases.Length; i++)
+                        if (originalPhases[i] != null)
+                            originalPhases[i].TimeTrigger = originalTriggers[i];
                 }
                 catch (Exception exception)
                 {
@@ -288,12 +284,13 @@ namespace CSARCHsPlugins.Events.EventArgs.Server
             }
 
             originalPhases = null;
+            originalTriggers = null;
             controller = null;
         }
 
         private void LogOriginalPhases()
         {
-            string triggers = string.Join(", ", originalPhases.Select(phase => phase.TimeTrigger.ToString("F1")));
+            string triggers = string.Join(", ", originalTriggers.Select(trigger => trigger.ToString("F1")));
             string functions = string.Join(", ", originalPhases.Select(phase => phase.Function.ToString()));
             ExiledLog.Debug($"[LCZ15Min] Original phase triggers: {triggers}");
             ExiledLog.Debug($"[LCZ15Min] Original phase functions: {functions}");
@@ -305,7 +302,7 @@ namespace CSARCHsPlugins.Events.EventArgs.Server
             {
                 double elapsed = stopwatch.Elapsed.TotalSeconds;
                 double expectedRemaining = Math.Max(0d, Math.Min(config.Duration, config.InitialDelay + config.Duration - elapsed));
-                double nativeElapsed = Time.time - controller.RoundStartTime + controller.TimeOffset;
+                double nativeElapsed = controller._timeElapsed;
                 double nativeRemaining = Math.Max(0d, Math.Min(config.Duration, config.InitialDelay + config.Duration - nativeElapsed));
                 ExiledLog.Debug($"[LCZ15Min] Real elapsed: {elapsed:F1}s; Expected remaining: {expectedRemaining:F1}s; Native remaining: {nativeRemaining:F1}s; Time deviation: {nativeRemaining - expectedRemaining:F1}s.");
                 yield return Timing.WaitForSeconds(DebugIntervalSeconds);
@@ -320,13 +317,13 @@ namespace CSARCHsPlugins.Events.EventArgs.Server
             debugCoroutine = default(CoroutineHandle);
         }
 
-        private static bool GetServerTimePrefix(ref double __result)
+        private static bool ElapsedTimePrefix(ref float __result)
         {
             Lcz15min current = instance;
             if (current == null || !current.isRoundActive || !current.stopwatch.IsRunning)
                 return true;
 
-            __result = current.stopwatch.Elapsed.TotalSeconds;
+            __result = (float)current.stopwatch.Elapsed.TotalSeconds;
             return false;
         }
 
